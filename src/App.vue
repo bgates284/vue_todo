@@ -17,6 +17,9 @@
               </button>
             </li>
             <li class="nav-item">
+              <a class="nav-link" href="/stream/">STREAM</a>
+            </li>
+            <li class="nav-item">
               <a
                 class="nav-link"
                 href="https://mvcportfolio-h3fdhzh7e9gfe2f6.canadaeast-01.azurewebsites.net/"
