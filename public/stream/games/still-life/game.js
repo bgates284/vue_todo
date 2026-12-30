@@ -7,6 +7,8 @@ import { FBXLoader } from "three/addons/loaders/FBXLoader.js";
 import { clone as cloneSkinned } from "three/addons/utils/SkeletonUtils.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
+import { createPads } from "../shared/pads.js";
+import { TOUCH, touchControls } from "../shared/touch.js";
 
 // ---- Settings ---------------------------------------------------------------------------------------------
 const W = 960, H = 600, CHAR_H = 52, EYE = 44, SHOT_H = 30, CRATE_H = 40, WALL_H = 90;
@@ -361,7 +363,10 @@ class Rig {
 
 // ---- Game state and rules ---------------------------------------------------------------------------------
 const savedView = store.get("view", "top"); // older versions saved true for first person
-const S = { phase: "loading", room: 1, score: 0, pitch: 0, view: savedView === true ? "first" : VIEWS.includes(savedView) ? savedView : "top", held: {}, aim: null, firing: false, ts: 0, newBest: false };
+const S = { phase: "loading", room: 1, score: 0, pitch: 0, view: savedView === true ? "first" : VIEWS.includes(savedView) ? savedView : "top", held: {}, aim: null, firing: false, ts: 0, newBest: false,
+  // Two players take turns: player 1 plays a run, then player 2 (turn), and the higher score wins (scores).
+  two: false, turn: 0, scores: [0, 0], pad: {} };
+const thumb = { x: 0, y: 0 }; let upright = false; // the on-screen stick; a phone held upright turns the overhead view
 const looking = () => S.view !== "top"; // first or third person: the mouse turns you and looks up and down
 let walls = [], doors = [], foes = [], shots = [], throws = [], drops = [], parts = [], corpses = [], P = null, playerRig = null, viewRig = null;
 let toSpawn = 0, maxLive = 0, spawnT = 0, banner = 0, dying = 0, burst = 0, nudge = 0, pulse = 0, moveX = 0, moveY = 0;
@@ -568,15 +573,23 @@ function step(dt) {
     // First and third person: W/S or up/down walk, A/D strafe, left/right (or the mouse) turn. Turning only nudges time.
     const turn = (k.ArrowRight ? 1 : 0) - (k.ArrowLeft ? 1 : 0), fw = (k.w || k.ArrowUp ? 1 : 0) - (k.s || k.ArrowDown ? 1 : 0), st = (k.d ? 1 : 0) - (k.a ? 1 : 0);
     if (turn) { P.ang += turn * 2.6 * dt; nudge = Math.max(nudge, 0.18); }
-    mx = Math.cos(P.ang) * fw - Math.sin(P.ang) * st; my = Math.sin(P.ang) * fw + Math.cos(P.ang) * st;
+    // A controller: the left stick walks and strafes, the right stick turns and looks up and down.
+    const pad = S.pad, fwp = fw - thumb.y - (pad.ly || 0) + (pad.up ? 1 : 0) - (pad.down ? 1 : 0), stp = st + thumb.x + (pad.lx || 0) + (pad.right ? 1 : 0) - (pad.left ? 1 : 0);
+    if (Math.abs(pad.rx || 0) > 0.2 || Math.abs(pad.ry || 0) > 0.2) { P.ang += (pad.rx || 0) * 2.8 * dt; S.pitch = clamp(S.pitch - (pad.ry || 0) * 1.6 * dt, -PITCH, PITCH); nudge = Math.max(nudge, 0.18); }
+    mx = Math.cos(P.ang) * fwp - Math.sin(P.ang) * stp; my = Math.sin(P.ang) * fwp + Math.cos(P.ang) * stp;
   } else if (P.alive && !banner) {
     if (k.a || k.ArrowLeft) mx--; if (k.d || k.ArrowRight) mx++; if (k.w || k.ArrowUp) my--; if (k.s || k.ArrowDown) my++;
-    if (touchStick) { let sx = (touchStick.x - touchStick.ox) / 50, sy = (touchStick.y - touchStick.oy) / 50; const l = Math.hypot(sx, sy); if (l > 1) { sx /= l; sy /= l; } mx += sx; my += sy; }
+    // A controller: the left stick (or D-pad) moves; the right stick points you, the way the mouse aims.
+    const pad = S.pad;
+    mx += (pad.lx || 0) + (pad.right ? 1 : 0) - (pad.left ? 1 : 0); my += (pad.ly || 0) + (pad.down ? 1 : 0) - (pad.up ? 1 : 0);
+    if (Math.hypot(pad.rx || 0, pad.ry || 0) > 0.35) { S.aim = null; const a = Math.atan2(pad.ry, pad.rx), da = Math.atan2(Math.sin(a - P.ang), Math.cos(a - P.ang)); P.ang = a; nudge = Math.min(0.18, nudge + Math.abs(da) * 0.08); }
+    if (upright) { mx += thumb.y; my -= thumb.x; } else { mx += thumb.x; my += thumb.y; }
   }
   const ml = Math.hypot(mx, my), moving = ml > 0.15;
   moveX = moving ? mx / ml * 230 : 0; moveY = moving ? my / ml * 230 : 0;
   if (moving) { P.x += moveX * dt; P.y += moveY * dt; push(P); }
-  if (P.alive && !looking()) { if (S.aim) P.ang = Math.atan2(S.aim.y - P.y, S.aim.x - P.x); else if (moving) P.ang = Math.atan2(my, mx); }
+  const padAiming = Math.hypot(S.pad.rx || 0, S.pad.ry || 0) > 0.35;
+  if (P.alive && !looking() && !padAiming) { if (S.aim) P.ang = Math.atan2(S.aim.y - P.y, S.aim.x - P.x); else if (moving) P.ang = Math.atan2(my, mx); }
   P.cd -= dt; P.punch -= dt; burst -= dt; nudge = Math.max(0, nudge - dt * 2.5); kick = Math.max(0, kick - dt * 6);
   if (S.firing && P.gun && P.ammo > 0 && P.cd <= 0) shoot();
   if (P.alive) take(false);
@@ -668,9 +681,13 @@ function syncWorld() {
 }
 function placeCameras() {
   const aspect = innerWidth / Math.max(1, innerHeight), tilt = 0.5, vf = THREE.MathUtils.degToRad(topCam.fov);
-  const d = Math.max((H * Math.cos(tilt) + WALL_H) / 2 / Math.tan(vf / 2), (W + 80) / 2 / (Math.tan(vf / 2) * aspect)) * 1.12;
+  // On a phone held upright the room is seen from its short side, so its length runs up the screen.
+  upright = TOUCH && aspect < 0.85; const deep = upright ? W : H, across = upright ? H : W;
+  const d = Math.max((deep * Math.cos(tilt) + WALL_H) / 2 / Math.tan(vf / 2), (across + 80) / 2 / (Math.tan(vf / 2) * aspect)) * (upright ? 1.03 : 1.12);
+  scene.fog.near = looking() && P?.alive !== false ? 1100 : Math.max(1100, d - 250); scene.fog.far = scene.fog.near + 1500; // the overhead view stands further back on a narrow screen
   topCam.aspect = aspect; topCam.updateProjectionMatrix();
-  topCam.position.set(W / 2, d * Math.cos(tilt), H / 2 + d * Math.sin(tilt)); topCam.lookAt(W / 2, 0, H / 2 + 12);
+  if (upright) { topCam.position.set(W / 2 + d * Math.sin(tilt), d * Math.cos(tilt), H / 2); topCam.lookAt(W / 2 + 12, 0, H / 2); }
+  else { topCam.position.set(W / 2, d * Math.cos(tilt), H / 2 + d * Math.sin(tilt)); topCam.lookAt(W / 2, 0, H / 2 + 12); }
   fpCam.aspect = aspect; fpCam.updateProjectionMatrix();
   if (!P) return;
   const cp = Math.cos(S.pitch), fx = Math.cos(P.ang) * cp, fh = Math.sin(S.pitch), fz = Math.sin(P.ang) * cp;
@@ -715,7 +732,7 @@ function drawOverlay() {
     }
   }
   // Minimap.
-  const k = Math.min(0.2, w / 5 / W), mw = W * k, mh = H * k, x0 = 18, y0 = h - 18 - mh;
+  const k = Math.min(0.2, w / 5 / W), mw = W * k, mh = H * k, x0 = 18, y0 = TOUCH ? 74 : h - 18 - mh; // clear of the thumb stick
   g.fillStyle = "rgba(10,12,20,0.65)"; g.beginPath(); g.roundRect(x0 - 4, y0 - 4, mw + 8, mh + 8, 8); g.fill();
   g.fillStyle = "#4a5380"; for (const wl of walls) g.fillRect(x0 + wl.x * k, y0 + wl.y * k, Math.max(1, wl.w * k), Math.max(1, wl.h * k));
   g.fillStyle = A + "40"; g.beginPath(); g.moveTo(x0 + P.x * k, y0 + P.y * k); g.arc(x0 + P.x * k, y0 + P.y * k, 40, P.ang - 0.6, P.ang + 0.6); g.closePath(); g.fill();
@@ -740,10 +757,31 @@ function showCard(title, line, hint, button) {
   $("card-button").hidden = !button; if (button) $("card-button").textContent = button;
   $("card").classList.toggle("new-best", S.phase === "over" && S.newBest);
 }
-function start() { S.score = 0; S.newBest = false; S.room = 1; build(); pose(); S.phase = "playing"; $("card").hidden = true; canvas.focus(); lockMouse(); }
-function pause() { if (S.phase !== "playing") return; S.phase = "paused"; S.held = {}; S.firing = false; showCard("Paused", "Press P or click Resume", "", "Resume"); }
+function start() {
+  // Taking turns: after player 1's run comes player 2's; after that a new match starts with player 1.
+  if (S.two && S.scores.waiting) { S.turn = 1; S.scores.waiting = false; }
+  else if (S.two) { S.turn = 0; S.scores = [0, 0]; }
+  S.score = 0; S.newBest = false; S.room = 1; build(); pose(); S.phase = "playing"; $("card").hidden = true; canvas.focus(); lockMouse();
+}
+/** Turns two players (taking turns) on or off on the start screen: Ⓐ on a second controller, or 2 and 1 on the keyboard. */
+function setTwo(on) {
+  if (S.two === on || S.phase !== "ready") return;
+  S.two = on; S.turn = 0; S.scores = [0, 0];
+  $("card-hint").textContent = on ? "2 players, taking turns: player 1 plays a run, then player 2 · 1 for one player" : best > 0 ? `Best ${best.toLocaleString("en-US")}` : "";
+}
+function pause() { if (S.phase !== "playing") return; S.phase = "paused"; S.held = {}; S.firing = S.padFiring = false; showCard("Paused", TOUCH ? "" : "Press P, Ⓐ or click Resume", "", "Resume"); }
 function resume() { if (S.phase !== "paused") return; S.phase = "playing"; $("card").hidden = true; canvas.focus(); lockMouse(); }
 function gameOver() {
+  if (S.two) {
+    // Taking turns: after player 1's run it is player 2's go; after player 2's, the higher score wins.
+    S.phase = "over"; S.newBest = false; S.scores[S.turn] = S.score;
+    if (document.pointerLockElement) document.exitPointerLock();
+    const fmt = (n) => n.toLocaleString("en-US");
+    if (S.turn === 0) { S.scores.waiting = true; showCard("Player 2's turn", `Player 1 scored ${fmt(S.score)}   ·   Room ${S.room}`, "Player 2: press Space or Ⓐ to play", "Play"); return; }
+    const [a, b] = S.scores;
+    showCard(a === b ? "A tie" : a > b ? "Player 1 wins" : "Player 2 wins", `Player 1  ${fmt(a)}   ·   Player 2  ${fmt(b)}`, "Press Space or Ⓐ to play again", "Play again");
+    return;
+  }
   S.phase = "over"; S.newBest = S.score > best; if (S.newBest) { best = S.score; store.set("best", best); }
   tell({ type: "score", game: "Still Life", score: S.score });
   if (document.pointerLockElement) document.exitPointerLock();
@@ -751,7 +789,7 @@ function gameOver() {
 }
 // V (or the View button) steps overhead -> first person -> third person. The two close-up views lock the mouse
 // to the game so it can turn you; Esc or P frees it.
-function lockMouse() { if (looking() && S.phase === "playing" && document.pointerLockElement !== canvas) try { canvas.requestPointerLock?.()?.catch?.(() => {}); } catch { /* not allowed now */ } }
+function lockMouse() { if (!TOUCH && looking() && S.phase === "playing" && document.pointerLockElement !== canvas) try { canvas.requestPointerLock?.()?.catch?.(() => {}); } catch { /* not allowed now */ } }
 function toggleView() {
   S.view = VIEWS[(VIEWS.indexOf(S.view) + 1) % VIEWS.length]; store.set("view", S.view); tell({ type: "view", view: S.view, firstPerson: S.view === "first" });
   if (!looking() && document.pointerLockElement) document.exitPointerLock(); else lockMouse();
@@ -766,6 +804,7 @@ addEventListener("keydown", (e) => {
   if (key === "Escape") { tell({ type: "back" }); return; }
   if (S.phase === "loading" || e.repeat) return;
   if (key === "v") { toggleView(); return; }
+  if (S.phase === "ready" && (key === "1" || key === "2")) { setTwo(key === "2"); return; }
   if (S.phase === "ready" || S.phase === "over") { if (key === " " || key === "Enter") start(); return; }
   if (key === "p" || (S.phase === "paused" && (key === " " || key === "Enter"))) { if (S.phase === "paused") resume(); else pause(); return; }
   if (S.phase !== "playing") return;
@@ -782,21 +821,19 @@ function aimAt(clientX, clientY) {
   ray.setFromCamera(ndc, topCam); if (!ray.ray.intersectPlane(aimPlane, hitPoint)) return null;
   return { x: hitPoint.x, y: hitPoint.z };
 }
-let touchStick = null;
+const lookFinger = { id: null, x: 0, y: 0 };
 canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 canvas.addEventListener("pointermove", (e) => {
   if (S.phase !== "playing" || !P) return;
   if (looking()) {
-    const dx = e.movementX || 0, dy = e.movementY || 0; if ((!dx && !dy) || !P.alive || banner) return;
+    let dx = e.movementX || 0, dy = e.movementY || 0; if (e.pointerType !== "mouse") { if (lookFinger.id !== e.pointerId) return; dx = e.clientX - lookFinger.x; dy = e.clientY - lookFinger.y; lookFinger.x = e.clientX; lookFinger.y = e.clientY; } if ((!dx && !dy) || !P.alive || banner) return;
     // Mouse moves turn you even before the pointer is locked (the first click locks it).
-    if (e.pointerType !== "mouse" && touchStick?.id === e.pointerId) return;
     // Turning and looking up or down only nudge time forward. The crosshair stays in the middle and rounds
     // fly to whatever it is on.
     const k = e.pointerType === "mouse" ? 0.0032 : 0.008;
-    P.ang += dx * k; S.pitch = clamp(S.pitch - dy * k, -PITCH, PITCH); nudge = Math.min(0.18, nudge + Math.hypot(dx, dy) * 0.004); return;
+    P.ang += dx * k * (e.pointerType === "mouse" ? 1 : 0.8); S.pitch = clamp(S.pitch - dy * k, -PITCH, PITCH); nudge = Math.min(0.18, nudge + Math.hypot(dx, dy) * 0.004); return;
   }
   if (e.pointerType === "mouse") { const a = aimAt(e.clientX, e.clientY); if (!a) return; if (S.aim) nudge = Math.min(0.18, nudge + Math.hypot(a.x - S.aim.x, a.y - S.aim.y) * 0.0015); S.aim = a; return; }
-  if (touchStick?.id === e.pointerId) { touchStick.x = e.clientX; touchStick.y = e.clientY; }
 });
 canvas.addEventListener("pointerdown", (e) => {
   canvas.focus();
@@ -810,21 +847,53 @@ canvas.addEventListener("pointerdown", (e) => {
     return;
   }
   try { canvas.setPointerCapture(e.pointerId); } catch { /* ignore */ }
-  if (e.clientX < innerWidth * 0.45 && !touchStick) { touchStick = { id: e.pointerId, ox: e.clientX, oy: e.clientY, x: e.clientX, y: e.clientY }; return; }
-  if (!looking()) { const a = aimAt(e.clientX, e.clientY); if (a) { S.aim = null; P.ang = Math.atan2(a.y - P.y, a.x - P.x); } }
+  if (looking()) { Object.assign(lookFinger, { id: e.pointerId, x: e.clientX, y: e.clientY }); return; } // turns you; Fire shoots
+  { const a = aimAt(e.clientX, e.clientY); if (a) { S.aim = null; P.ang = Math.atan2(a.y - P.y, a.x - P.x); } }
   shoot();
 });
-const release = (e) => { if (e.pointerType === "mouse") S.firing = false; if (touchStick?.id === e.pointerId) touchStick = null; };
+const release = (e) => { if (e.pointerType === "mouse") S.firing = false; if (lookFinger.id === e.pointerId) lookFinger.id = null; };
 canvas.addEventListener("pointerup", release); canvas.addEventListener("pointercancel", release);
 document.addEventListener("pointerlockchange", () => { if (document.pointerLockElement !== canvas && looking() && S.phase === "playing") pause(); });
-$("t-throw").addEventListener("pointerdown", (e) => { e.preventDefault(); throwGun(); });
-$("t-view").addEventListener("pointerdown", (e) => { e.preventDefault(); toggleView(); });
+touchControls({
+  phase: () => S.phase === "playing" ? "play" : S.phase === "ready" ? "ready" : "", pause, back: () => tell({ type: "back" }), two: { on: () => S.two, set: setTwo }, wide: true,
+  help: [["Left thumb", "Move. Time moves when you do"], ["Tap", "Shoot where you tap"], ["Throw", "Throw your gun: it stuns and disarms"], ["Swap", "Take a gun from the floor"], ["View", "Overhead, or close up: drag to look, Fire to shoot"]],
+  stick: (x, y) => { thumb.x = x; thumb.y = y; },
+  buttons: [
+    { label: "Fire", at: [16, 22], size: 84, show: looking, down: () => { S.firing = true; shoot(); }, up: () => { S.firing = false; } },
+    { label: "Throw", at: [112, 14], size: 64, down: throwGun }, { label: "Swap", at: [112, 88], size: 56, down: () => take(true) }, { label: "View", at: [26, 118], size: 60, down: toggleView }],
+});
+
+// Controllers: left stick moves, right stick aims (overhead) or turns and looks (close-up views), Ⓐ or a right
+// bumper or trigger fires (hold to keep firing), Ⓑ or a left bumper or trigger throws the gun, Ⓧ or Ⓨ swaps for a
+// dropped gun, ⋯ (Select) changes the view, Start pauses. Taking turns, each player uses their own controller.
+const pads = createPads(2);
+const FIRE = ["a", "r1", "r2"], THROW = ["b", "l1", "l2"];
+function pollPads() {
+  const states = pads();
+  if (S.phase === "ready") {
+    if (states[1].pressed("a") || states[1].pressed("start")) { setTwo(true); return; }
+    if (states[1].pressed("b")) { setTwo(false); return; }
+  }
+  // Whose controller plays: player 2's on their turn (if there is a second one), otherwise the first.
+  const s = S.two && S.turn === 1 && states[1].connected ? states[1] : states[S.two && S.phase === "over" && S.scores.waiting && states[1].connected ? 1 : 0], p = s.pressed;
+  S.pad = S.phase === "playing" ? s.held : {};
+  if (S.phase === "loading") return;
+  if (S.phase === "ready" || S.phase === "over") { if (p("a") || p("start")) start(); else if (p("b")) tell({ type: "back" }); return; }
+  if (S.phase === "paused") { if (p("a") || p("start")) resume(); else if (p("b")) tell({ type: "back" }); return; }
+  if (p("start")) { pause(); return; }
+  if (p("select")) toggleView();
+  if (FIRE.some(p)) { S.firing = S.padFiring = true; shoot(); }
+  else if (S.padFiring && !FIRE.some((b) => s.held[b])) S.firing = S.padFiring = false;
+  if (THROW.some(p)) throwGun();
+  if (p("x") || p("y")) take(true);
+}
 
 // ---- Loop -------------------------------------------------------------------------------------------------
 let last = performance.now();
 function frame(now) {
   requestAnimationFrame(frame);
   const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  pollPads();
   if (S.phase === "playing") step(dt);
   if (P) { syncWorld(); placeCameras(); }
   renderer.setSize(innerWidth, innerHeight, false);
@@ -836,5 +905,5 @@ requestAnimationFrame(frame);
 await loadAssets((done, total) => { $("card-line").textContent = `Loading characters… ${done} of ${total}`; });
 build(); pose();
 S.phase = "ready";
-showCard("Still Life", "Time moves when you move.", best > 0 ? `Best ${best.toLocaleString("en-US")}` : "", "Start");
+showCard("Still Life", "Time moves when you move.", (best > 0 ? `Best ${best.toLocaleString("en-US")} · ` : "") + "2 players take turns: Ⓐ on a second controller, or press 2", "Start");
 tell({ type: "ready", models: { player: !!assets.player, enemy: !!assets.enemy }, motions: Object.keys(assets.clips) });

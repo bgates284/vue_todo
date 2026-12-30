@@ -8,10 +8,13 @@ import { FBXLoader } from "three/addons/loaders/FBXLoader.js";
 import { clone as cloneSkinned } from "three/addons/utils/SkeletonUtils.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
+import { cleanPass } from "../shared/clean-pass.js";
 import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 import { Reflector } from "three/addons/objects/Reflector.js";
+import { createPads } from "../shared/pads.js";
+import { TOUCH, tallFov, touchControls } from "../shared/touch.js";
 
 const $ = (id) => document.getElementById(id);
 const rand = Math.random, clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v)), lerp = (a, b, t) => a + (b - a) * t;
@@ -172,6 +175,7 @@ const camera = new THREE.PerspectiveCamera(38, 16 / 9, 2, 8000);
 const target = new THREE.WebGLRenderTarget(16, 16, { type: THREE.HalfFloatType, samples: 4 });
 const composer = new EffectComposer(renderer, target);
 composer.addPass(new RenderPass(scene, camera));
+composer.addPass(cleanPass()); // keeps a stray invalid pixel from flashing black blocks through the glow
 const bloom = new UnrealBloomPass(new THREE.Vector2(16, 16), 0.45, 0.5, 0.88);
 composer.addPass(bloom);
 composer.addPass(new OutputPass());
@@ -586,6 +590,8 @@ function killShot(s, popIt = true) { if (popIt) { burst(s.x, s.y + (s.wave ? 6 :
 const S = {
   phase: "loading", sub: "", subT: 0, gt: 0, firstHit: false, demo: true, score: 0, wins: [0, 0], round: 1, time: ROUND_TIME, hitstop: 0, slow: 0, shake: 0,
   f: [], ai: [null, null], pick: 0, ladder: [], stage: 0, you: null, finisher: null, newBest: false, champion: false,
+  // Two players: versus is on, player 2 fights as S.you2, and both pick a fighter in turn (picks, pickWho).
+  versus: false, you2: null, picks: [], pickWho: 0,
 };
 let unlocked = !!store.get("goliath", false);
 
@@ -726,8 +732,9 @@ function knockOut(f, o) {
     o.st = "dizzy"; o.t = 0; o.loop("dizzy", 1, 0.2); o.hp = 0;
     S.sub = "finish"; S.subT = 0; S.finisher = { by: f, on: o, go: false };
     S.slow = 0.6; sfx.ko(); sfx.say("Finish it!");
-    showBanner("FINISH IT!", f === S.you ? "Press L (or →L) for the showstopper" : "", "danger", 2.2);
-    if (f === S.you) $("prompt").hidden = false, $("prompt").textContent = "PRESS L";
+    const human = !S.demo && (f === S.you || f === S.you2), who = f === S.you ? 1 : 2;
+    showBanner("FINISH IT!", !human ? "" : S.versus ? `Player ${who}: special for the showstopper` : TOUCH ? "Press Special for the showstopper" : "Press L (or →L, or Ⓨ) for the showstopper", "danger", 2.2);
+    if (human) $("prompt").hidden = false, $("prompt").textContent = S.versus ? `PLAYER ${who} · SPECIAL` : TOUCH ? "PRESS SPECIAL" : "PRESS L";
     return;
   }
   o.st = "fly"; o.t = 0; o.once("fly", 0.02, 1.0, 0.06); o.lastRoot = o.rootAt("fly", o.ct); o.face = -f.face; o.juggles = 9;
@@ -969,7 +976,8 @@ function newFight(d0, d1, aiLevel) {
   for (const s of shots) killShot(s, false); shots.length = 0;
   S.f = [new Fighter(d0, 0), new Fighter(d1, 1)];
   S.you = S.demo ? null : S.f[0];
-  S.ai = [S.demo ? makeAI(0.55) : null, makeAI(aiLevel)];
+  S.you2 = S.versus && !S.demo ? S.f[1] : null; // in versus, player 2 fights instead of the computer
+  S.ai = [S.demo ? makeAI(0.55) : null, S.you2 ? null : makeAI(aiLevel)];
   S.wins = [0, 0]; S.round = 1; S.finisher = null;
   runeMat.color.copy(d1.c).lerp(ACCENT, 0.5).multiplyScalar(0.4);
   startRound(true);
@@ -1018,8 +1026,8 @@ function step(dt) {
     default: break; // "post": the fight is over and a card is up
   }
   if (S.hitstop > 0) { S.hitstop -= dt; for (const f of S.f) f.animate(0); return; }
-  if (S.ai[0]) think(a, b, S.ai[0], dt); else if (!S.demo && S.phase === "fight") humanInput(a);
-  if (S.ai[1]) think(b, a, S.ai[1], dt);
+  if (S.ai[0]) think(a, b, S.ai[0], dt); else if (!S.demo && S.phase === "fight") humanInput(a, 0);
+  if (S.ai[1]) think(b, a, S.ai[1], dt); else if (S.you2 && S.phase === "fight") humanInput(b, 1);
   stepFighter(a, b, dt); stepFighter(b, a, dt);
   separate(a, b);
   stepShots(dt);
@@ -1047,6 +1055,12 @@ function endRound() {
   if (!decided) { S.round++; startRound(false); return; }
   if (S.demo) { startDemo(); return; }
   S.sub = "post";
+  if (S.versus) {
+    const w = S.wins[0] >= 2 ? 0 : 1;
+    S.phase = "over"; sfx.win(); sfx.say(`Player ${w + 1} wins`);
+    showCard(`PLAYER ${w + 1} WINS`, `${S.f[w].def.name} beats ${S.f[1 - w].def.name}   ·   Rounds ${S.wins[w]}–${S.wins[1 - w]}`, "Space or Ⓐ for a rematch · Enter or Ⓑ for new fighters", "Rematch");
+    return;
+  }
   if (S.wins[0] >= 2) {
     addScore(1000 * (S.stage + 1));
     S.stage++;
@@ -1081,7 +1095,7 @@ function syncWorld(dt, real, time) {
   const [a, b] = S.f;
   let pos = tv.set(0, 40, 260), look = p3.set(0, 26, 0);
   if (S.phase === "select" && a) {
-    pos.set(a.x + 34, 34, 120); look.set(a.x + 34, 28, 0);
+    const narrow = camera.aspect < 0.9; pos.set(a.x + (narrow ? 0 : 34), narrow ? 26 : 34, narrow ? 135 : 120); look.set(a.x + (narrow ? 0 : 34), narrow ? 6 : 28, 0);
   } else if (a && b) {
     const mid = (a.x + b.x) / 2, sep = Math.abs(a.x - b.x), dist = clamp(sep * 0.8 + 112, 150, 300);
     pos.set(mid, 30 + dist * 0.06, dist); look.set(mid, 27, 0);
@@ -1153,7 +1167,7 @@ function pop(text, at, color, size = 1) {
   el.style.color = css(color); el.style.fontSize = 18 * size + "px"; marks.append(el);
   pops.push({ el, x: at.x, y: (at.y || 0) + (at.k || 1) * 44 + 6, z: 0, life: 1.4 });
 }
-function addScore(n) { S.score += n; }
+function addScore(n) { if (!S.versus) S.score += n; } // two players fight for the win, not for a score
 const comboT = [0, 0];
 function showCombo(f, n) {
   const i = S.f.indexOf(f), el = $("combo" + i);
@@ -1165,13 +1179,13 @@ function syncHud(dt) {
   $("hud").hidden = !(S.phase === "fight" || S.phase === "paused" || S.phase === "result" || S.phase === "over") || S.demo;
   $("sound").hidden = S.phase === "loading";
   if (S.f.length === 2 && !$("hud").hidden) {
-    const key = [S.f[0].def.id, S.f[1].def.id, S.wins.join(), S.stage, S.demo].join("|");
+    const key = [S.f[0].def.id, S.f[1].def.id, S.wins.join(), S.stage, S.demo, S.versus].join("|");
     if (key !== hudKey) {
       hudKey = key;
       for (let i = 0; i < 2; i++) {
         const f = S.f[i];
         $("name" + i).textContent = f.def.name; $("name" + i).style.color = css(f.def.c);
-        $("tag" + i).textContent = i === 0 ? "YOU" : "CPU";
+        $("tag" + i).textContent = S.versus ? `P${i + 1}` : i === 0 ? "YOU" : "CPU";
         $("medals" + i).innerHTML = [0, 1].map((k) => `<i class="${S.wins[i] > k ? "on" : ""}"></i>`).join("");
       }
       $("fightno").textContent = S.ladder.length ? `FIGHT ${Math.min(S.stage + 1, S.ladder.length)} OF ${S.ladder.length}` : "";
@@ -1184,13 +1198,13 @@ function syncHud(dt) {
       // The Overdrive meter: fills, then reads READY; during Overdrive it drains with the time left.
       const mfrac = f.od > 0 ? f.od / OD_TIME : f.meter / 100, el = $("meter" + i);
       el.style.width = mfrac * 100 + "%"; el.style.background = css(f.def.c);
-      const label = f.od > 0 ? "OVERDRIVE" : f.meter >= 100 ? (i === 0 ? "READY · U" : "READY") : "";
+      const label = f.od > 0 ? "OVERDRIVE" : f.meter >= 100 ? (i === 0 ? "READY · U" : S.versus ? "READY · ;" : "READY") : "";
       if ($("mlabel" + i).textContent !== label) $("mlabel" + i).textContent = label;
-      if (f.meter >= 100 && !f.wasFull && i === 0 && S.sub === "fight") sfx.ready();
+      if (f.meter >= 100 && !f.wasFull && (i === 0 || S.versus) && S.sub === "fight") sfx.ready();
       f.wasFull = f.meter >= 100;
     }
     const t = Math.ceil(S.time); $("timer").textContent = t; $("timer").classList.toggle("low", t <= 10);
-    $("score").textContent = fmt(S.score);
+    $("score").textContent = S.versus ? "" : fmt(S.score);
   }
   for (let i = 0; i < 2; i++) if (comboT[i] > 0 && (comboT[i] -= dt) <= 0) $("combo" + i).classList.remove("show");
   for (const p of pops) {
@@ -1229,6 +1243,8 @@ function playable() { return ROSTER.filter((d) => !d.boss || unlocked); }
 function openSelect() {
   sfx.ensure();
   S.phase = "select"; S.demo = false; $("card").hidden = true; $("select").hidden = false; $("banner").hidden = true;
+  S.pickWho = 0; S.picks = [];
+  $("select").querySelector("h2").textContent = S.versus ? "PLAYER 1 · CHOOSE YOUR FIGHTER" : "CHOOSE YOUR FIGHTER";
   for (const s of shots) killShot(s, false); shots.length = 0;
   const list = $("roster"); list.innerHTML = "";
   ROSTER.forEach((d, i) => {
@@ -1256,6 +1272,12 @@ function choose(i, quiet) {
 function confirmPick() {
   const d = ROSTER[S.pick]; if (d.boss && !unlocked) return;
   sfx.confirm(); sfx.say(d.name);
+  if (S.versus) {
+    // Player 1 picks, then player 2; then straight to the fight.
+    S.picks[S.pickWho] = S.pick;
+    if (S.pickWho === 0) { S.pickWho = 1; $("select").querySelector("h2").textContent = "PLAYER 2 · CHOOSE YOUR FIGHTER"; return; }
+    $("select").hidden = true; startVersus(); return;
+  }
   $("select").hidden = true;
   const rivals = shuffle(ROSTER.filter((r) => r.id !== d.id && !r.boss).map((r) => r.id));
   // Six fights: the five rivals, then Goliath (or, playing as Goliath, all six of the others).
@@ -1274,6 +1296,19 @@ function nextFight() {
   // Rivals get tougher up the ladder.
   const level = foe.boss ? 0.85 : clamp(0.18 + S.stage * 0.13, 0, 0.8);
   newFight(me, foe, level);
+  sfx.say(`${me.name}. Versus. ${foe.name}`);
+}
+/** A two-player fight between the fighters the players picked, in a random courtyard mood. */
+function startVersus() {
+  const me = ROSTER[S.picks[0]], foe = ROSTER[S.picks[1]];
+  S.demo = false; S.phase = "versus"; S.phaseT = 0; S.ladder = []; S.stage = 0; S.score = 0; S.champion = false;
+  $("card").hidden = true; $("card").classList.remove("new-best"); hudKey = "";
+  $("vs-l").innerHTML = `${me.name}<small>Player 1</small>`; $("vs-l").style.color = me.color;
+  $("vs-r").innerHTML = `${foe.name}<small>Player 2</small>`; $("vs-r").style.color = foe.color;
+  setMood(Math.floor(rand() * 3));
+  $("vs-at").textContent = `2 PLAYERS  ·  ${mood.name.toUpperCase()}`;
+  $("vs").hidden = false;
+  newFight(me, foe, 0);
   sfx.say(`${me.name}. Versus. ${foe.name}`);
 }
 function champion() {
@@ -1297,7 +1332,7 @@ function gameOver() {
 function continueRun() { S.score = 0; S.newBest = false; $("card").classList.remove("new-best"); nextFight(); }
 function pause() {
   if (S.demo || S.phase !== "fight") return;
-  S.phase = "paused"; for (const k in held) held[k] = false; sfx.hush();
+  S.phase = "paused"; for (const h of held) for (const k in h) h[k] = false; sfx.hush();
   showCard("Paused", `Score ${fmt(S.score)}   ·   ${S.f[0].def.name} vs ${S.f[1].def.name}   ·   Round ${S.round}`, "Press P or Space to carry on", "Resume");
 }
 function resume() { if (S.phase !== "paused") return; S.phase = "fight"; $("card").hidden = true; canvas.focus(); }
@@ -1307,78 +1342,137 @@ function primary() {
   else if (S.phase === "select") confirmPick();
   else if (S.phase === "paused") resume();
   else if (S.phase === "result") nextFight();
-  else if (S.phase === "over") { if (S.champion) { $("card").hidden = true; openSelect(); } else continueRun(); }
+  else if (S.phase === "over") { if (S.versus) startVersus(); else if (S.champion) { $("card").hidden = true; openSelect(); } else continueRun(); }
+}
+/** Turns two-player versus on or off (on the title screen): Ⓐ on a second controller, or 2 and 1 on the keyboard. */
+function setVersus(on) {
+  if (S.versus === on) return;
+  S.versus = on; sfx.select();
+  $("card-hint").textContent = on ? "2 players, versus · Press Space or Ⓐ to choose fighters · 1 (or Ⓑ on controller 2) for one player"
+    : "Press Space to choose your fighter · 2 players: Ⓐ on a second controller, or press 2";
 }
 $("card-button").addEventListener("click", primary);
 
-// ---- Input: keyboard and gamepad ---------------------------------------------------------------------------------
-const held = {};
+// ---- Input: keyboard and controllers ----------------------------------------------------------------------------
+// One player: W A S D or the arrows, J K L (or Z X C), Space or Shift to block, U or V for Overdrive.
+// Versus: player 1 keeps W A S D with J K L, Space and U; player 2 has the arrows with , . / to punch, kick and
+// special, ' to block and ; for Overdrive. Controllers: the first is player 1, the second player 2.
+const held = [{}, {}]; // keyboard directions and block, per player
 const DIRS = { a: "left", arrowleft: "left", d: "right", arrowright: "right", w: "up", arrowup: "up", s: "down", arrowdown: "down", " ": "block", shift: "block" };
 const BUTTONS = { j: "punch", z: "punch", k: "kick", x: "kick", l: "special", c: "special" };
-function humanInput(f) {
-  const pad = padState;
-  const x = (held.right || pad.right ? 1 : 0) - (held.left || pad.left ? 1 : 0);
-  f.in.dir = x * f.face; f.in.down = !!(held.down || pad.down); f.in.block = !!(held.block || pad.block);
+const DIRS2 = { arrowleft: "left", arrowright: "right", arrowup: "up", arrowdown: "down", "'": "block" };
+const BUTTONS2 = { ",": "punch", ".": "kick", "/": "special" };
+const ARROWS = new Set(["arrowleft", "arrowright", "arrowup", "arrowdown"]);
+const blankPad = () => ({ left: false, right: false, up: false, down: false, block: false });
+let padState = [blankPad(), blankPad()];
+const fighterOf = (i) => (i === 0 ? S.you : S.you2);
+function humanInput(f, i) {
+  const pad = padState[i], keys = held[i];
+  const x = (keys.right || pad.right ? 1 : 0) - (keys.left || pad.left ? 1 : 0);
+  f.in.dir = x * f.face; f.in.down = !!(keys.down || pad.down); f.in.block = !!(keys.block || pad.block);
 }
-function youPress(button) {
-  const f = S.you; if (!f) return;
+function playerPress(i, button) {
+  const f = fighterOf(i); if (!f) return;
   if (S.sub === "finish" && S.finisher?.by === f && button === "special") { doFinisher(f); return; }
-  humanInput(f); press(f, button);
+  humanInput(f, i); press(f, button);
+}
+function stepPick(dir) {
+  const list = playable(), at = list.indexOf(ROSTER[S.pick]);
+  choose(ROSTER.indexOf(list[(at + dir + list.length) % list.length]));
 }
 addEventListener("keydown", (e) => {
   const key = e.key.toLowerCase();
-  if (["arrowleft", "arrowright", "arrowup", "arrowdown", " "].includes(key)) e.preventDefault();
+  if (["arrowleft", "arrowright", "arrowup", "arrowdown", " ", "'", "/"].includes(key)) e.preventDefault();
   if (key === "escape") { tell({ type: "back" }); return; }
   if (key === "m") { sfx.ensure(); sfx.toggle(); syncSound(); return; }
   sfx.ensure();
+  if (S.phase === "title" && (key === "1" || key === "2")) { setVersus(key === "2"); return; }
   if (S.phase === "select") {
-    if (key === "arrowleft" || key === "a") { const list = playable(); const i = list.indexOf(ROSTER[S.pick]); choose(ROSTER.indexOf(list[(i - 1 + list.length) % list.length])); }
-    else if (key === "arrowright" || key === "d") { const list = playable(); const i = list.indexOf(ROSTER[S.pick]); choose(ROSTER.indexOf(list[(i + 1) % list.length])); }
+    if (key === "arrowleft" || key === "a") stepPick(-1);
+    else if (key === "arrowright" || key === "d") stepPick(1);
     else if (key === " " || key === "enter" || key === "j") confirmPick();
     return;
   }
-  if (S.phase === "over" && key === "enter" && !S.champion) { $("card").hidden = true; openSelect(); return; }
+  if (S.phase === "over" && key === "enter" && (S.versus || !S.champion)) { $("card").hidden = true; openSelect(); return; }
   if (["title", "paused", "result", "over"].includes(S.phase)) { if (key === " " || key === "enter" || (key === "p" && S.phase === "paused")) primary(); return; }
   if (key === "p") { pause(); return; }
   if (S.phase !== "fight" || !S.you) return;
-  if (DIRS[key]) {
-    if (DIRS[key] === "up" && !held.up && !e.repeat) S.you.in.jump = true;
-    held[DIRS[key]] = true;
+  // In versus the arrows and , . / ' ; belong to player 2.
+  const two = S.versus && S.you2 && (ARROWS.has(key) || DIRS2[key] || BUTTONS2[key] || key === ";");
+  const i = two ? 1 : 0, dirs = two ? DIRS2 : DIRS, buttons = two ? BUTTONS2 : BUTTONS;
+  const dir = dirs[key];
+  if (dir) {
+    if (dir === "up" && !held[i].up && !e.repeat) fighterOf(i).in.jump = true;
+    held[i][dir] = true;
   }
-  if (BUTTONS[key] && !e.repeat) youPress(BUTTONS[key]);
-  if ((key === "u" || key === "v") && !e.repeat) overdrive(S.you);
+  if (buttons[key] && !e.repeat) playerPress(i, buttons[key]);
+  if (!e.repeat && (two ? key === ";" : key === "u" || key === "v")) overdrive(fighterOf(i));
 });
-addEventListener("keyup", (e) => { const key = e.key.toLowerCase(); if (DIRS[key]) held[DIRS[key]] = false; });
-// Standard gamepad mapping: X punch, A kick, Y special, B / bumpers block, Start pause.
-const padPrev = {};
-let padState = { left: false, right: false, up: false, down: false, block: false };
+addEventListener("keyup", (e) => {
+  const key = e.key.toLowerCase();
+  if (S.versus && (ARROWS.has(key) || DIRS2[key])) { held[1][DIRS2[key]] = false; return; }
+  if (DIRS[key]) held[0][DIRS[key]] = false;
+});
+// Controllers (standard layout): X punch, A kick, Y special, B or a bumper or left trigger block, right trigger
+// Overdrive, Start pause. On the menus Ⓐ goes on and Ⓑ goes back; a second controller's Ⓐ on the title screen
+// starts two-player versus.
+const pads = createPads(2);
 function pollPad() {
-  const out = { left: false, right: false, up: false, down: false, block: false };
-  let pads = []; try { pads = navigator.getGamepads ? [...navigator.getGamepads()] : []; } catch { pads = []; }
-  const p = pads.find((q) => q && q.connected); if (!p) { padState = out; return; }
-  const b = (i) => !!p.buttons[i]?.pressed, ax = p.axes[0] || 0, ay = p.axes[1] || 0;
-  out.left = b(14) || ax < -0.45; out.right = b(15) || ax > 0.45; out.up = b(12) || ay < -0.6; out.down = b(13) || ay > 0.55; out.block = b(1) || b(4) || b(5) || b(6);
-  const edge = (name, now) => { const was = padPrev[name]; padPrev[name] = now; return now && !was; };
-  if (edge("start", b(9)) || edge("a0", b(0) && S.phase !== "fight")) { if (S.phase === "fight") pause(); else primary(); }
-  if (S.phase === "select") { if (edge("l", out.left)) choose(ROSTER.indexOf(playable()[(playable().indexOf(ROSTER[S.pick]) - 1 + playable().length) % playable().length])); if (edge("r", out.right)) choose(ROSTER.indexOf(playable()[(playable().indexOf(ROSTER[S.pick]) + 1) % playable().length])); }
-  if (S.phase === "fight" && S.you) {
-    if (edge("up", out.up)) S.you.in.jump = true;
-    if (edge("x", b(2))) youPress("punch");
-    if (edge("a", b(0))) youPress("kick");
-    if (edge("y", b(3))) youPress("special");
-    if (edge("rt", b(7))) overdrive(S.you);
-  } else { edge("up", out.up); edge("x", b(2)); edge("a", b(0)); edge("y", b(3)); edge("rt", b(7)); }
-  padState = out;
+  const states = pads();
+  padState = states.map((s) => ({ left: !!s.held.left, right: !!s.held.right, up: !!s.held.up, down: !!s.held.down, block: !!(s.held.b || s.held.l1 || s.held.r1 || s.held.l2) }));
+  for (let i = 0; i < states.length; i++) {
+    const p = states[i].pressed;
+    if (S.phase === "title") {
+      if (i === 1 && (p("a") || p("start"))) { setVersus(true); continue; }
+      if (i === 1 && p("b")) { setVersus(false); continue; }
+      if (i === 0 && p("b")) { tell({ type: "back" }); return; }
+    }
+    if (S.phase === "select") {
+      if (p("left")) stepPick(-1);
+      if (p("right")) stepPick(1);
+      if (p("a") || p("start")) { confirmPick(); return; }
+      continue;
+    }
+    if (S.phase === "fight") {
+      if (p("start")) { pause(); return; }
+      const f = fighterOf(i);
+      if (!f || (i === 1 && !S.versus)) continue;
+      if (p("up")) f.in.jump = true;
+      if (p("x")) playerPress(i, "punch");
+      if (p("a")) playerPress(i, "kick");
+      if (p("y")) playerPress(i, "special");
+      if (p("r2")) overdrive(f);
+      continue;
+    }
+    if (p("a") || p("start")) { primary(); return; }
+    if (p("b")) {
+      if (S.phase === "paused") { tell({ type: "back" }); return; }
+      if (S.phase === "over") { $("card").hidden = true; openSelect(); return; }
+    }
+  }
 }
 canvas.addEventListener("pointerdown", () => { canvas.focus(); sfx.ensure(); if (S.phase === "title") openSelect(); });
 canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+if (TOUCH) document.querySelector("#select .help").textContent = "Tap a fighter to look, tap again to fight";
+$("leave").addEventListener("click", () => tell({ type: "back" }));
+let upWas = false;
+touchControls({
+  phase: () => S.phase === "fight" ? "play" : S.phase === "title" ? "ready" : "", pause, back: () => tell({ type: "back" }), wide: true,
+  help: [["Left thumb", "Walk, crouch and jump"], ["Punch, Kick", "Tap in a row for a chain. Down + Punch is an uppercut, down + Kick a sweep"], ["Special", "An energy shot; with forward, a dash attack"], ["Block", "Hold. Add down to block sweeps"], ["Overdrive", "Lights up when your meter is full"]],
+  stick: (x, y) => { const h = held[0], up = y < -0.6; h.left = x < -0.4; h.right = x > 0.4; h.down = y > 0.5; h.up = up; if (up && !upWas && S.phase === "fight" && S.you) S.you.in.jump = true; upWas = up; },
+  buttons: [
+    { label: "Punch", at: [92, 14], size: 70, down: () => playerPress(0, "punch") }, { label: "Kick", at: [14, 30], size: 70, down: () => playerPress(0, "kick") },
+    { label: "Special", at: [22, 112], size: 66, down: () => playerPress(0, "special"), hot: () => S.sub === "finish" }, { label: "Block", at: [104, 96], size: 66, down: () => { held[0].block = true; }, up: () => { held[0].block = false; } },
+    { label: "Over-\ndrive", at: [28, 190], size: 60, down: () => { if (S.you) overdrive(S.you); }, show: () => (S.you?.meter ?? 0) >= 100, hot: () => true }],
+});
 addEventListener("blur", () => pause());
 document.addEventListener("visibilitychange", () => { if (document.hidden) pause(); });
 
+const baseFov = camera.fov;
 function resize() {
   const w = innerWidth, hh = innerHeight;
   renderer.setSize(w, hh, false); composer.setSize(w, hh); bloom.resolution.set(w, hh);
-  camera.aspect = w / hh; camera.updateProjectionMatrix();
+  camera.aspect = w / hh; camera.fov = tallFov(baseFov, camera.aspect, 1.25, 74); camera.updateProjectionMatrix();
 }
 addEventListener("resize", resize);
 resize();
@@ -1388,7 +1482,7 @@ syncSound();
 showCard("SHOWDOWN", $("card-line").textContent, "Loading the fighters…", "Play");
 loadAssets((n, total) => { $("card-hint").textContent = `Loading the fighters… ${n} / ${total}`; }).then(() => {
   startDemo();
-  $("card-hint").textContent = "Press Space to choose your fighter"; $("card-button").disabled = false;
+  $("card-hint").textContent = "Press Space to choose your fighter · 2 players: Ⓐ on a second controller, or press 2"; $("card-button").disabled = false;
 });
 let last = performance.now(), clock = 0;
 function frame(now) {

@@ -24,11 +24,15 @@ export function loadSettings() {
     themeName: s.themeName || "Midnight",
     customThemes: Array.isArray(s.customThemes) ? s.customThemes : [],
     favorites: new Set(Array.isArray(s.favorites) ? s.favorites : []),
-    volume: Number.isFinite(s.volume) ? s.volume : 80,
     // Radio visuals style (see visualizer.js): "off" until chosen.
     visuals: ["off", "psychedelic", "spectrum", "oscilloscope", "rings"].includes(s.visuals) ? s.visuals : "off",
     // Live TV language filter; empty for all languages.
     liveLanguage: typeof s.liveLanguage === "string" ? s.liveLanguage : "",
+    // Movies order: "newest" (last uploaded first) or "az".
+    movieSort: s.movieSort === "az" ? "az" : "newest",
+    // Audio track and subtitles last chosen, by name ("off": no subtitles); empty leaves it to the stream.
+    audioTrack: typeof s.audioTrack === "string" ? s.audioTrack : "",
+    subtitleTrack: typeof s.subtitleTrack === "string" ? s.subtitleTrack : "",
   };
 }
 export function saveSettings(settings) {

@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
 <title>Still Life</title>
 <!-- Still Life in 3D: its own page, so the web app (in an iframe) and the desktop app (in WebView2) share one game.
      Query: accent=RRGGBB (theme colour), best=N (best score kept by the host). -->
@@ -36,9 +36,6 @@
   #card button:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
   #card.new-best p { color: var(--accent); }
   [hidden] { display: none !important; }
-  .touch { position: absolute; right: 14px; bottom: 14px; display: none; gap: 10px; }
-  .touch button { min-width: 72px; height: 52px; border: 0; border-radius: 14px; background: rgba(40, 45, 66, 0.85); color: #fff; font: 600 15px "Segoe UI", system-ui, sans-serif; touch-action: none; }
-  @media (pointer: coarse) { .touch { display: flex; } .keys.mouse { display: none !important; } }
   @media (pointer: fine) { .touch-hint { display: none; } }
 </style>
 </head>
@@ -61,13 +58,14 @@
     <b>Right-click or Q</b><span>Throw your gun: it stuns and disarms</span>
     <b>E</b><span>Swap for a dropped gun</span>
     <b>V</b><span>Change view: overhead, first person, third person (the mouse looks around)</span>
+    <b>Controller</b><span>Left stick move, right stick aim (or look), Ⓐ or right trigger shoot, Ⓑ or left trigger throw, Ⓧ swap gun, ⋯ view, Start pause</span>
+    <b>2 players</b><span>Take turns: Ⓐ on a second controller, or 2, on this screen. Player 1 plays a run, then player 2; the higher score wins</span>
     <b>P</b><span>Pause</span>
     <b>Esc</b><span>Back to Games</span>
   </div>
   <p class="hint touch-hint" id="card-touch">Drag on the left to move. Tap elsewhere to shoot there.</p>
   <button id="card-button" hidden>Start</button>
 </div>
-<div class="touch"><button id="t-throw" type="button">Throw</button><button id="t-view" type="button">View</button></div>
 <script type="module" src="./game.js"></script>
 </body>
 </html>

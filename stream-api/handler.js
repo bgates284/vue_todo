@@ -1,4 +1,4 @@
-// STREAM's small server, for /stream/api/*: a stream proxy, a stream probe and music search.
+// STREAM's small server, for /stream/api/*: a stream proxy, a stream probe, music search and trailers.
 //
 // Browsers can only play a stream with JavaScript (hls.js, mpegts.js) when the stream's server allows
 // cross-origin requests, and most IPTV servers don't. /stream/api/proxy fetches the stream on the page's
@@ -7,6 +7,7 @@
 // This file uses only web-standard APIs (fetch, Request, Response, URL, streams), so the same code runs as a
 // Netlify edge function (netlify/edge-functions/stream-api.js) and under Node (stream-api/node.js).
 import * as music from "./music.js";
+import * as trailer from "./trailer.js";
 
 const ROOT = "/stream/api";
 const USER_AGENT = "VLC/3.0.21 LibVLC/3.0.21"; // what the desktop app sent; some providers require it
@@ -38,6 +39,7 @@ export async function handle(request, options = {}) {
       case "/music/home": return await musicAnswer(async () => ({ sections: await music.home() }), { error: "Recommendations aren't available right now. Search still works if you're connected." });
       case "/music/collection": return await musicAnswer(async () => (await music.collection(q.get("id") ?? "")) ?? { error: "This list couldn't be opened. Check the connection and try again." }, { error: "This list couldn't be opened. Check the connection and try again." });
       case "/music/radio": return await musicAnswer(async () => ({ items: await music.radio(q.get("id") ?? "") }), { items: [] });
+      case "/trailer": return await trailerAnswer(q.get("title") ?? "", q.get("year") ?? "");
       default: return text("Not found", 404);
     }
   } catch (error) {
@@ -48,6 +50,11 @@ export async function handle(request, options = {}) {
 
 async function musicAnswer(ask, fallback) {
   try { return json(await ask()); } catch { return json(fallback); }
+}
+
+// A movie's trailer: YouTube video ids, best first, which public/stream/trailer plays.
+async function trailerAnswer(title, year) {
+  try { return json({ ids: await trailer.find(title, year) }); } catch (error) { return json({ error: trailer.problem(error) }); }
 }
 
 // ---- Which addresses may be fetched ------------------------------------------------------------------------

@@ -4,12 +4,15 @@
 // maps road z to -z, so the squad runs toward -z.
 import * as THREE from "three";
 import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
+import { cleanPass } from "../shared/clean-pass.js";
 import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 import { Reflector } from "three/addons/objects/Reflector.js";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
+import { createPads } from "../shared/pads.js";
+import { tallFov, touchControls } from "../shared/touch.js";
 
 const $ = (id) => document.getElementById(id);
 const rand = Math.random, clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v)), lerp = (a, b, t) => a + (b - a) * t;
@@ -119,6 +122,7 @@ const camera = new THREE.PerspectiveCamera(55, 16 / 9, 2, 12000);
 const target = new THREE.WebGLRenderTarget(16, 16, { type: THREE.HalfFloatType, samples: 4 });
 const composer = new EffectComposer(renderer, target);
 composer.addPass(new RenderPass(scene, camera));
+composer.addPass(cleanPass()); // keeps a stray invalid pixel from flashing black blocks through the glow
 const bloom = new UnrealBloomPass(new THREE.Vector2(16, 16), 0.55, 0.45, 0.92);
 composer.addPass(bloom);
 composer.addPass(new OutputPass());
@@ -656,7 +660,7 @@ function hidePools(kind, from) { for (let i = from; i < pools[kind].length; i++)
 const shield = new THREE.Mesh(new THREE.SphereGeometry(1, 40, 24), new THREE.ShaderMaterial({
   transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, uniforms: { time: { value: 0 }, fade: { value: 1 } },
   vertexShader: "varying vec3 vN; varying vec3 vV; varying vec3 vP; void main(){ vec4 w = modelMatrix * vec4(position, 1.0); vP = position; vN = normalize(mat3(modelMatrix) * normal); vV = normalize(cameraPosition - w.xyz); gl_Position = projectionMatrix * viewMatrix * w; }",
-  fragmentShader: "uniform float time; uniform float fade; varying vec3 vN; varying vec3 vV; varying vec3 vP; void main(){ float f = pow(1.0 - abs(dot(vN, vV)), 2.2); float band = 0.5 + 0.5 * sin(vP.y * 18.0 - time * 5.0); vec3 c = vec3(0.35, 0.8, 1.0) * (f * 0.6 + band * 0.03); gl_FragColor = vec4(c * fade, 1.0); }",
+  fragmentShader: "uniform float time; uniform float fade; varying vec3 vN; varying vec3 vV; varying vec3 vP; void main(){ float f = pow(clamp(1.0 - abs(dot(vN, vV)), 0.0, 1.0), 2.2); float band = 0.5 + 0.5 * sin(vP.y * 18.0 - time * 5.0); vec3 c = vec3(0.35, 0.8, 1.0) * (f * 0.6 + band * 0.03); gl_FragColor = vec4(c * fade, 1.0); }",
 }));
 shield.visible = false; scene.add(shield);
 
@@ -838,7 +842,9 @@ function sizeEnemy(o) { o.n = Math.max(3, Math.round(S.count * (0.45 + rand() * 
 function step(dt) {
   const lv = S.level, G = GUNS[S.gun], R = radius(S.count), lim = Math.max(0, HALF - 6 - R);
   let want = S.x;
-  if (keys.left || keys.right) want = S.x + ((keys.right ? 1 : 0) - (keys.left ? 1 : 0)) * 1000; else if (pointerX !== null) want = pointerX;
+  if (keys.left || keys.right) want = S.x + ((keys.right ? 1 : 0) - (keys.left ? 1 : 0)) * 1000;
+  else if (Math.abs(padX) > 0.2) want = S.x + padX * 1000; // a controller's stick or D-pad
+  else if (pointerX !== null) want = pointerX;
   const before = S.x;
   S.x = clamp(S.x + clamp(want - S.x, -560 * dt, 560 * dt), -lim, lim);
   S.vx = lerp(S.vx, (S.x - before) / Math.max(dt, 1e-4), 0.2);
@@ -1134,7 +1140,7 @@ function placeCamera(dt, R) {
   camera.lookAt(camLook);
   camera.rotateZ(clamp(-S.vx * 0.00022, -0.06, 0.06));
   S.punch *= Math.exp(-5 * dt);
-  const want = 55 + S.punch + (S.frenzy > 0 ? 3 : 0);
+  const want = tallFov(55, camera.aspect, 0.72, 78) + S.punch + (S.frenzy > 0 ? 3 : 0);
   if (Math.abs(fov - want) > 0.01) { fov = lerp(fov, want, 1 - Math.exp(-10 * dt)); camera.fov = fov; camera.updateProjectionMatrix(); }
   moon.position.set(camPos.x - 260, 700, -S.dist + 260); moon.target.position.set(S.x, 0, -S.dist - 120);
 }
@@ -1183,7 +1189,15 @@ function showBanner(title, line, danger, time) {
 
 // ---- Game flow and input ---------------------------------------------------------------------------------
 const keys = { left: false, right: false };
-let pointerX = null;
+let pointerX = null, padX = 0;
+// Two players take turns: player 1 plays a run, then player 2, and the higher score wins.
+const turns = { two: false, turn: 0, scores: [0, 0], waiting: false };
+function setTwo(on) {
+  if (turns.two === on || S.phase !== "ready") return;
+  turns.two = on; sfx.ensure();
+  $("card-hint").textContent = on ? "2 players, taking turns: player 1 plays a run, then player 2 · Press Space or Ⓐ to start · 1 for one player"
+    : "Press Space to start · 2 players: Ⓐ on a second controller, or press 2";
+}
 function showCard(title, line, hint, button) {
   const home = title === "HEADCOUNT"; $("logo").toggleAttribute("hidden", !home); $("card-title").hidden = home;
   $("card-title").textContent = title; $("card-line").textContent = line; $("card-hint").textContent = hint;
@@ -1192,6 +1206,8 @@ function showCard(title, line, hint, button) {
 }
 function start() {
   sfx.ensure();
+  if (turns.two && turns.waiting) { turns.turn = 1; turns.waiting = false; }
+  else if (turns.two) { turns.turn = 0; turns.scores = [0, 0]; }
   S.score = 0; S.level = 1; S.gun = 0; S.streak = 0; S.newBest = false; build();
   S.phase = "playing"; $("card").hidden = true; $("hud").hidden = false; canvas.focus();
   showBanner("Level 1", "Grow the squad. Reach the Warden.", false, 1.6);
@@ -1199,6 +1215,16 @@ function start() {
 function pause() { if (S.phase !== "playing") return; S.phase = "paused"; keys.left = keys.right = false; showCard("Paused", `Score ${fmt(S.score)}   ·   Level ${S.level}`, "Press Space or P to carry on", "Resume"); }
 function resume() { if (S.phase !== "paused") return; S.phase = "playing"; $("card").hidden = true; canvas.focus(); }
 function gameOver() {
+  if (turns.two) {
+    // Taking turns: after player 1's run it is player 2's go; after player 2's, the higher score wins.
+    S.phase = "over"; S.newBest = false; sfx.over();
+    const score = Math.round(S.score); turns.scores[turns.turn] = score;
+    if (turns.turn === 0) { turns.waiting = true; showCard("Player 2's turn", `Player 1 scored ${fmt(score)}   ·   Level ${S.level}`, "Player 2: press Space or Ⓐ to play", "Play"); return; }
+    const [a, b] = turns.scores;
+    showCard(a === b ? "A tie" : a > b ? "Player 1 wins" : "Player 2 wins", `Player 1  ${fmt(a)}   ·   Player 2  ${fmt(b)}`, "Press Space or Ⓐ to play again", "Play again");
+    $("card").classList.remove("new-best");
+    return;
+  }
   S.phase = "over"; const score = Math.round(S.score);
   if (score > best) { best = score; S.newBest = true; store.set("best", best); }
   tell({ type: "score", score });
@@ -1212,6 +1238,7 @@ addEventListener("keydown", (e) => {
   if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", " "].includes(e.key)) e.preventDefault();
   if (key === "Escape") { tell({ type: "back" }); return; }
   if (key === "m") { sfx.ensure(); sfx.toggle(); syncSound(); return; }
+  if (S.phase === "ready" && (key === "1" || key === "2")) { setTwo(key === "2"); return; }
   if (S.phase === "ready" || S.phase === "over") { if (key === " " || key === "Enter") start(); return; }
   if (key === "p" || (S.phase === "paused" && (key === " " || key === "Enter"))) { if (S.phase === "paused") resume(); else pause(); return; }
   if (key === "ArrowLeft" || key === "a") { keys.left = true; pointerX = null; }
@@ -1225,6 +1252,26 @@ addEventListener("keyup", (e) => {
 function aimAt(clientX) { const r = canvas.getBoundingClientRect(); pointerX = ((clientX - r.left) / r.width - 0.5) * 2 * HALF * 1.3; }
 canvas.addEventListener("pointermove", (e) => { if (e.pointerType === "mouse" || e.buttons) aimAt(e.clientX); });
 canvas.addEventListener("pointerdown", (e) => { canvas.focus(); aimAt(e.clientX); if (S.phase === "ready" || S.phase === "over") start(); });
+// Controllers: the stick or D-pad steers, Ⓐ or Start starts and resumes, Start pauses, Ⓑ goes back to Games from the
+// start, pause or game-over card. Taking turns, each player steers with their own controller.
+const pads = createPads(2);
+function pollPads() {
+  const states = pads();
+  if (S.phase === "ready") {
+    if (states[1].pressed("a") || states[1].pressed("start")) { setTwo(true); return; }
+    if (states[1].pressed("b")) { setTwo(false); return; }
+  }
+  const mine = turns.two && (turns.turn === 1 || turns.waiting) && states[1].connected ? 1 : 0, s = states[mine], p = s.pressed;
+  padX = S.phase === "playing" ? clamp((s.held.lx || 0) + (s.held.right ? 1 : 0) - (s.held.left ? 1 : 0), -1, 1) : 0;
+  if (padX) pointerX = null;
+  if (S.phase === "ready" || S.phase === "over") { if (p("a") || p("start")) start(); else if (p("b")) tell({ type: "back" }); return; }
+  if (S.phase === "paused") { if (p("a") || p("start")) resume(); else if (p("b")) tell({ type: "back" }); return; }
+  if (S.phase === "playing" && p("start")) pause();
+}
+touchControls({
+  phase: () => S.phase === "playing" ? "play" : S.phase === "ready" ? "ready" : "", pause, back: () => tell({ type: "back" }), two: { on: () => turns.two, set: setTwo },
+  help: [["Drag", "Steer the squad. It fires by itself"], ["Gates", "Run through the better one; shooting it raises its number"], ["Crates", "Shoot them open for a bigger gun"], ["Saws, turrets", "Dodge them, or shoot them first"]],
+});
 addEventListener("blur", () => pause());
 document.addEventListener("visibilitychange", () => { if (document.hidden) pause(); });
 
@@ -1239,13 +1286,14 @@ addEventListener("resize", resize);
 resize();
 
 build();
-showCard("HEADCOUNT", "Lead your squad down the neon road and take down the Warden.", "Press Space to start", "Play");
+showCard("HEADCOUNT", "Lead your squad down the neon road and take down the Warden.", "Press Space to start · 2 players: Ⓐ on a second controller, or press 2", "Play");
 let last = performance.now();
 function frame(now) {
   requestAnimationFrame(frame);
   const real = Math.min(0.05, (now - last) / 1000); last = now;
   let dt = real;
   if (S.slow > 0) { S.slow -= real; dt *= 0.3; }
+  pollPads();
   if (S.phase === "playing") { S.time += dt; step(dt); }
   else if (S.phase === "ready") S.time += dt;
   const visual = S.phase === "paused" ? 0 : dt;
